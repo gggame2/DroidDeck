@@ -31,6 +31,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
+          cache-read-only: false
           cache-cleanup: on-success
 
       - name: Resolve the pinned Android NDK
@@ -82,6 +83,8 @@ jobs:
         id: unit-tests
         env:
           DROIDDECK_BUILD_LABEL: ${{ steps.build-label.outputs.label }}
+          ORG_GRADLE_PROJECT_droiddeckMavenCentralMirror: https://maven-central.storage-download.googleapis.com/maven2
+          ORG_GRADLE_PROJECT_robolectricMavenMirror: https://maven-central.storage-download.googleapis.com/maven2
         run: |
           set -o pipefail
           mkdir -p app/build

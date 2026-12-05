@@ -1,7 +1,10 @@
 pluginManagement {
     repositories {
         google()
-        mavenCentral()
+        mavenCentral {
+            def mirror = providers.gradleProperty('droiddeckMavenCentralMirror').orNull
+            if (mirror) url = uri(mirror)
+        }
         gradlePluginPortal()
     }
 }
@@ -21,7 +24,10 @@ dependencyResolutionManagement {
             }
         }
         google()
-        mavenCentral()
+        mavenCentral {
+            def mirror = providers.gradleProperty('droiddeckMavenCentralMirror').orNull
+            if (mirror) url = uri(mirror)
+        }
         maven { url 'https://jitpack.io' }
     }
 }
