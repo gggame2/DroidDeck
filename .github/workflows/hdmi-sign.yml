@@ -1,0 +1,124 @@
+name: Sign DroidDeck HDMI test APK
+
+on:
+  workflow_call:
+    inputs:
+      build_commit:
+        type: string
+        required: true
+      build_run:
+        type: string
+        default: ''
+    secrets:
+      DROIDDECK_HDMI_KEYSTORE_B64:
+        required: true
+      DROIDDECK_HDMI_KEYSTORE_PASSWORD:
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  sign:
+    name: Sign and verify isolated HDMI APK
+    if: github.repository == 'gggame2/DroidDeck' && github.ref == 'refs/heads/hdmi/pr-3426' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BUILD_COMMIT: ${{ inputs.build_commit }}
+      BUILD_RUN: ${{ inputs.build_run || github.run_id }}
+      HDMI_PACKAGE: com.droiddeck.launcher.hdmitest
+    steps:
+      - name: Verify the prior build and test gate
+        if: inputs.build_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+          [[ "$BUILD_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" | jq -e --arg sha "$BUILD_COMMIT" '
+            .head_sha == $sha and .head_branch == "hdmi/pr-3426"
+            and .path == ".github/workflows/hdmi-test.yml" and .status == "completed"
+          '
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/jobs?per_page=100" | jq -e '
+            any(.jobs[]; .name == "Compile APK" and .conclusion == "success")
+            and any(.jobs[]; .name == "Compile and test APK" and .conclusion == "success")
+          '
+
+      - uses: actions/download-artifact@v4
+        if: inputs.build_run == ''
+        with:
+          name: droiddeck-hdmi-build-input
+          path: in
+
+      - uses: actions/download-artifact@v4
+        if: inputs.build_run != ''
+        with:
+          name: droiddeck-hdmi-build-input
+          path: in
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run }}
+
+      - name: Sign with the Fork's persistent test key
+        env:
+          HDMI_KEYSTORE_B64: ${{ secrets.DROIDDECK_HDMI_KEYSTORE_B64 }}
+          HDMI_KEYSTORE_PASSWORD: ${{ secrets.DROIDDECK_HDMI_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          grep -Fx "Built commit: $BUILD_COMMIT" in/source-changes.txt
+          : "${HDMI_KEYSTORE_B64:?Missing DROIDDECK_HDMI_KEYSTORE_B64}"
+          : "${HDMI_KEYSTORE_PASSWORD:?Missing DROIDDECK_HDMI_KEYSTORE_PASSWORD}"
+          key="$RUNNER_TEMP/droiddeck-hdmi.p12"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; base64 --decode <<<"$HDMI_KEYSTORE_B64" > "$key")
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          mkdir -p out
+          "$TOOLS/zipalign" -P 16 -f 4 in/app-release.apk "$RUNNER_TEMP/app-aligned.apk"
+          "$TOOLS/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-pass env:HDMI_KEYSTORE_PASSWORD \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false \
+            --out "out/DroidDeck-HDMI-PR3426-${BUILD_COMMIT::7}.apk" "$RUNNER_TEMP/app-aligned.apk"
+
+      - name: Verify package, signature and checksum
+        env:
+          HDMI_CERT_SHA256: ${{ vars.DROIDDECK_HDMI_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          : "${HDMI_CERT_SHA256:?Missing DROIDDECK_HDMI_CERT_SHA256}"
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          apk="out/DroidDeck-HDMI-PR3426-${BUILD_COMMIT::7}.apk"
+          "$TOOLS/zipalign" -c -P 16 4 "$apk"
+          package=$("$TOOLS/aapt" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          test "$package" = "$HDMI_PACKAGE"
+          "$TOOLS/apksigner" verify --verbose --print-certs-pem "$apk" | tee out/signature.txt
+          grep -Fxq 'Number of signers: 1' out/signature.txt
+          grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' out/signature.txt
+          grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' out/signature.txt
+          awk '/^-----BEGIN CERTIFICATE-----$/ {capture=1} capture {print} /^-----END CERTIFICATE-----$/ {exit}' \
+            out/signature.txt > "$RUNNER_TEMP/droiddeck-hdmi-certificate.pem"
+          signer=$(openssl x509 -in "$RUNNER_TEMP/droiddeck-hdmi-certificate.pem" -outform DER | sha256sum | cut -d ' ' -f1)
+          if [ "$signer" != "${HDMI_CERT_SHA256,,}" ]; then
+            echo "::error::APK certificate SHA-256 $signer does not match the configured test certificate"
+            exit 1
+          fi
+          (cd out && sha256sum -- *.apk > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
+          cp in/source-changes.* out/
+          {
+            printf 'Commit: %s\nPackage: %s\nCertificate SHA-256: %s\n' "$BUILD_COMMIT" "$package" "$signer"
+            printf 'Build run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$BUILD_RUN"
+            printf 'Signing run: %s/%s/actions/runs/%s (attempt %s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'Signing workflow commit: %s\n' "$GITHUB_SHA"
+            printf 'APK compilation, lint, unit tests, native tests, package and signature checks passed.\n'
+            cat out/SHA256SUMS.txt
+          } > out/build-result.txt
+          cat out/build-result.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: droiddeck-hdmi-pr-3426
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true

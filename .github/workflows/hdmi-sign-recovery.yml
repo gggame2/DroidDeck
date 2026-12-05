@@ -1,0 +1,20 @@
+name: Sign previously tested DroidDeck HDMI APK
+
+on:
+  push:
+    branches: [hdmi/pr-3426]
+    paths: [.github/workflows/hdmi-sign-recovery.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  sign:
+    uses: ./.github/workflows/hdmi-sign.yml
+    with:
+      build_run: '47503665308'
+      build_commit: dc5f6b5e95319c194841c935ee681ff0b60a793c
+    secrets:
+      DROIDDECK_HDMI_KEYSTORE_B64: ${{ secrets.DROIDDECK_HDMI_KEYSTORE_B64 }}
+      DROIDDECK_HDMI_KEYSTORE_PASSWORD: ${{ secrets.DROIDDECK_HDMI_KEYSTORE_PASSWORD }}
