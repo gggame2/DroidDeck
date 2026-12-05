@@ -1,64 +1,25 @@
-name: Unit tests
-run-name: ${{ github.event_name == 'pull_request' && format('unit tests for pr {0} on {1} against {2}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.base.sha) || format('unit tests for {0} on {1}', github.ref_name, github.sha) }}
+name: HDMI Android unit tests
 
-# Runs beside Build APK rather than inside it, so a test build is published as soon as the APK compiles.
-# Build validation folds this workflow's result into the "Build APK" commit status, and Release APKs requires it.
-on:
-  push:
-    branches: [ main ]
-    paths-ignore:
-      - '**/*.md'
-      - 'LICENSE'
-      - '.gitignore'
-      - 'docs/**'
-      - '.github/ISSUE_TEMPLATE/**'
-  pull_request:
-    branches: [ main ]
-    types: [ opened, synchronize, reopened, ready_for_review ]
-    paths-ignore:
-      - '**/*.md'
-      - 'LICENSE'
-      - '.gitignore'
-      - 'docs/**'
-      - '.github/ISSUE_TEMPLATE/**'
-  workflow_dispatch:
+on: workflow_call
 
 permissions:
   contents: read
-  actions: read
-
-concurrency:
-  group: unit-tests-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   unit-tests:
     name: Unit tests
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           sparse-checkout: |
             /*
             !/docs/releases/media/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-
-      - name: Merge the pinned APK base
-        if: github.event_name == 'pull_request'
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          git config user.name "ci"
-          git config user.email "ci@users.noreply.github.com"
-          git fetch --no-tags origin "$PR_BASE_SHA"
-          git merge-tree --write-tree HEAD FETCH_HEAD >/dev/null || true
-          git merge --no-ff --no-edit FETCH_HEAD || { echo "::error::the pull request conflicts with main; Build APK lists the files"; exit 1; }
 
       - name: Check out MaliBridge
         run: git submodule update --init external/MaliBridge
@@ -70,8 +31,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-          cache-cleanup: ${{ github.event_name == 'pull_request' && 'never' || 'on-success' }}
+          cache-cleanup: on-success
 
       - name: Resolve the pinned Android NDK
         run: bash tools/ci/resolve-ndk.sh
@@ -79,9 +39,6 @@ jobs:
       - name: Set the APK build label
         id: build-label
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BUILD_REF: ${{ github.ref_name }}
           BUILD_SHA: ${{ github.sha }}
         run: bash tools/ci/build-label.sh
@@ -124,7 +81,6 @@ jobs:
         id: unit-tests
         env:
           DROIDDECK_BUILD_LABEL: ${{ steps.build-label.outputs.label }}
-          SGDB_API_KEY: ${{ secrets.SGDB_API_KEY }}
         run: |
           set -o pipefail
           mkdir -p app/build
@@ -181,7 +137,7 @@ jobs:
       # A pull request's cache is visible only to that pull request, and each copy is hundreds of megabytes against the
       # repository's 10 GB cache limit. Only main saves, so every pull request restores main's set.
       - name: Store Robolectric's Android jars
-        if: always() && github.event_name != 'pull_request' && steps.robolectric-jars-final.outputs.save == 'true'
+        if: always() && steps.robolectric-jars-final.outputs.save == 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.robolectric-jars.outputs.path }}
