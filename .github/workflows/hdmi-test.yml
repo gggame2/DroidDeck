@@ -1,0 +1,764 @@
+name: Build DroidDeck HDMI test APK
+run-name: 'HDMI PR #3426 · ${{ github.sha }}'
+
+on:
+  push:
+    branches: [hdmi/pr-3426]
+  workflow_dispatch:
+    inputs:
+      rebuild_preloads:
+        description: Rebuild preloads instead of reusing the approved binary snapshot
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: droiddeck-hdmi-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_MAIN: 872c5e183482db6f760dcf5a12d3df146a7901ab
+  HDMI_PR_HEAD: 999ade633fcc67060d9deeb554caa5fa3f0c704f
+  HDMI_PACKAGE: com.droiddeck.launcher.hdmitest
+
+jobs:
+  source:
+    name: Pin source tree
+    if: github.repository == 'gggame2/DroidDeck' && github.ref == 'refs/heads/hdmi/pr-3426' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tree-sha: ${{ steps.source.outputs.tree-sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          sparse-checkout: |
+            /*
+            !/docs/releases/media/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Record pinned source tree
+        id: source
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$UPSTREAM_MAIN" HEAD
+          git merge-base --is-ancestor "$HDMI_PR_HEAD" HEAD
+          echo "tree-sha=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+  xbox:
+    name: Xbox ARM64 backend
+    needs: source
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          sparse-checkout: |
+            /*
+            !/docs/releases/media/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify pinned source tree
+        env:
+          SOURCE_TREE: ${{ needs.source.outputs.tree-sha }}
+        run: test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+      - name: Plan component identities
+        id: plan
+        run: python3 tools/components/prepare.py plan
+      - uses: actions/cache@v4
+        id: xbox-cache
+        with:
+          path: |
+            app/src/main/assets/linuxfs/usr/local/lib/droiddeck-xbox
+            app/build/xbox/xodus-droiddeck-source.tar.xz
+            app/build/xbox/runtime/*-source.tar.xz
+          key: xbox-v2-${{ steps.plan.outputs.xbox }}
+      - name: Build Xbox backend
+        if: steps.xbox-cache.outputs.cache-hit != 'true'
+        run: python3 tools/components/prepare.py xbox
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xbox-arm64
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-xbox
+          retention-days: 14
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xbox-corresponding-source
+          path: |
+            app/build/xbox/xodus-droiddeck-source.tar.xz
+            app/build/xbox/runtime/*-source.tar.xz
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  components:
+    name: Prepare verified components
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          sparse-checkout: |
+            /*
+            !/docs/releases/media/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify pinned source tree
+        env:
+          SOURCE_TREE: ${{ needs.source.outputs.tree-sha }}
+        run: test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+      - name: Resolve the pinned Android NDK
+        run: bash tools/ci/resolve-ndk.sh
+      - name: Check out MaliBridge
+        run: git submodule update --init external/MaliBridge
+
+      - name: Plan component identities
+        id: plan
+        run: python3 tools/components/prepare.py plan
+      - name: Cache remaining Linux runtime assets
+        id: preloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/src/main/assets/linuxfs
+            !app/src/main/assets/linuxfs/usr/local/lib/droiddeck-comet
+            !app/src/main/assets/linuxfs/usr/local/lib/droiddeck-xbox
+            !app/src/main/assets/linuxfs/i386/libddsession.so
+            !app/src/main/assets/linuxfs/i386/libfakeinput.so
+            !app/src/main/assets/linuxfs/i386/libfaultreport.so
+            !app/src/main/assets/linuxfs/libddaudit.so
+            !app/src/main/assets/linuxfs/libddfastpath.so
+            !app/src/main/assets/linuxfs/libddnatv-hook.so
+            !app/src/main/assets/linuxfs/libddsession.so
+            !app/src/main/assets/linuxfs/libfakeinput.so
+            !app/src/main/assets/linuxfs/libssbs.so
+            !app/src/main/assets/linuxfs/usr/local/bin/droiddeck-clipboard
+            !app/src/main/assets/linuxfs/x86_64/libddsession.so
+            !app/src/main/assets/linuxfs/x86_64/libfakeinput.so
+            !app/src/main/assets/linuxfs/x86_64/libfaultreport.so
+            !app/src/main/assets/linuxfs/x86_64/libvulkan-thunk.so
+            !app/src/main/assets/linuxfs/x86_64/libwebkitinput.so
+          key: runtime-v9-${{ steps.plan.outputs.runtime }}
+
+      - name: Cache PulseAudio 13.0 source
+        id: pa-src
+        uses: actions/cache@v4
+        with:
+          path: pa13
+          key: pulseaudio-src-${{ steps.plan.outputs.pulseaudio-source }}
+      - name: Cache proot
+        id: proot
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/src/main/jniLibs/arm64-v8a/libproot.so
+            app/src/main/jniLibs/arm64-v8a/libproot-loader.so
+          key: proot-v2-${{ steps.plan.outputs.proot }}
+      - name: Cache GOG Galaxy companion
+        id: comet
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-comet
+          key: comet-v2-${{ steps.plan.outputs.comet }}
+
+      - name: Restore verified preload snapshots
+        id: component-preloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_PRELOAD_REBUILD: ${{ inputs.rebuild_preloads || 'false' }}
+          COMPONENT_TRUSTED_BASE: ${{ env.UPSTREAM_MAIN }}
+        run: python3 tools/components/prepare.py preload-snapshot
+
+      - name: Prepare required Linux build tools once
+        env:
+          COMPONENTS_TO_BUILD: >-
+            ${{ steps.preloads.outputs.cache-hit != 'true' && 'runtime' || '' }}
+            ${{ steps.component-preloads.outputs.arm64 != 'true' && 'arm64-preloads' || '' }}
+            ${{ steps.comet.outputs.cache-hit != 'true' && 'comet' || '' }}
+            vkbridge
+        run: python3 tools/components/prepare.py tools
+
+      - name: Build changed ARM64 preloads
+        if: steps.component-preloads.outputs.arm64 != 'true'
+        run: python3 tools/components/prepare.py arm64-preloads
+
+      - name: Prepare remaining Linux runtime assets
+        if: steps.preloads.outputs.cache-hit != 'true'
+        run: python3 tools/components/prepare.py runtime
+
+      - name: Build the Mali bridge's Linux side
+        run: python3 tools/components/prepare.py vkbridge
+
+      - name: Fetch the Debian image the preloads build in
+        if: steps.component-preloads.outputs.x86 != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DROIDDECK_DEBIAN_IMAGE_REPOSITORY: Droid-Deck/DroidDeck
+        run: python3 tools/components/prepare.py debian-image
+
+      - name: Build the x86 preloads FEX guests load (glibc 2.31)
+        if: steps.component-preloads.outputs.x86 != 'true'
+        run: python3 tools/components/prepare.py x86-preloads
+
+      - name: Bundle the droiddeck-esync packs
+        run: python3 tools/components/prepare.py esync
+
+      - name: Fetch PulseAudio 13.0 source
+        if: steps.pa-src.outputs.cache-hit != 'true'
+        run: python3 tools/components/prepare.py pulseaudio-source
+
+      - name: Fetch DirectAudio (tools/directaudio/release.env)
+        run: python3 tools/components/prepare.py directaudio
+
+      - name: Build the AAudio sink into the audio bundle
+        run: python3 tools/components/prepare.py audio
+
+      - name: Build proot
+        if: steps.proot.outputs.cache-hit != 'true'
+        run: python3 tools/components/prepare.py proot
+
+      - name: Build the non-Adreno test additions (Mali bridge client, Venus GL probe, Xclipse layer)
+        run: |
+          set -euo pipefail
+          bash tools/ci/install-ubuntu-packages.sh gcc-aarch64-linux-gnu libc6-dev-arm64-cross libvulkan-dev
+          D=app/src/main/assets/linuxfs
+          mkdir -p "$D/usr/local/bin" "$D/usr/local/lib/droiddeck-xclipse"
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -fvisibility=hidden -pthread \
+            -o "$D/usr/local/lib/droiddeck-xclipse/libVkLayer_droiddeck_xclipse.so" tools/linuxfs/xclipse-layer/xclipse_layer.c -ldl
+          aarch64-linux-gnu-strip --strip-unneeded "$D/usr/local/lib/droiddeck-xclipse/libVkLayer_droiddeck_xclipse.so"
+          install -m644 tools/linuxfs/xclipse-layer/VkLayer_droiddeck_xclipse.json "$D/usr/local/lib/droiddeck-xclipse/"
+          aarch64-linux-gnu-gcc -O2 -Wall -o "$D/usr/local/bin/droiddeck-glprobe" tools/venus/glprobe.c -ldl
+          aarch64-linux-gnu-strip --strip-unneeded "$D/usr/local/bin/droiddeck-glprobe"
+
+      - name: Check the preloads
+        run: |
+          set -euo pipefail
+          bash tools/linuxfs/check-preloads.sh app/src/main/assets/linuxfs
+          D=app/src/main/assets/linuxfs
+          VKB="$D/usr/local/lib/vkbridge/libvulkan_droidbridge.so"
+          test -f "$VKB" && test -f "$D/usr/local/share/vkbridge/droidbridge_icd.json" && test -f "$D/usr/local/bin/droiddeck-vkbridge-smoke"
+          VKB_NEED=$(readelf -d "$VKB" | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' | grep -vx 'libc.so.6' | grep -vx 'ld-linux-aarch64.so.1' || true)
+          [ -z "$VKB_NEED" ] || { echo "::error::the bridge ICD needs $VKB_NEED"; exit 1; }
+          [ "$(readelf -Ws "$VKB" | awk '$4 == "FUNC" && $5 == "GLOBAL" && $7 != "UND" {sub(/@.*/, "", $8); print $8}' | grep -c '^vk_icd')" = 3 ] || { echo "::error::the bridge ICD does not export the loader interface"; exit 1; }
+
+      - name: Build GOG Galaxy companion
+        if: steps.comet.outputs.cache-hit != 'true'
+        run: python3 tools/components/prepare.py comet
+
+      - name: Build the DiRT 3 / DiRT Showdown ws2_32 stand-in
+        run: python3 tools/components/prepare.py dirt-ws2
+
+      - name: Cache graphics driver inputs
+        uses: actions/cache@v4
+        with:
+          path: app/build/quest-inputs
+          key: quest-inputs-${{ hashFiles('tools/quest/build-driver.py') }}
+      - name: Prepare graphics driver variants
+        run: python3 tools/quest/build-driver.py "$ANDROID_HOME/ndk/$NDK_VERSION"
+      - name: Record and pack prepared components
+        run: python3 tools/components/prepare.py pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prepared-components
+          path: app/build/prepared-components.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  build:
+    needs: [source, components, xbox]
+    name: Compile APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          sparse-checkout: |
+            /*
+            !/docs/releases/media/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+          submodules: recursive
+
+      - name: No private key in the tree
+        run: |
+          set -euo pipefail
+          keys=$(git ls-files | grep -iE '\.(jks|keystore|p12|pfx|pk8|pem|key)$' | grep -vx 'keystore/testkey.p12' || true)
+          if [ -n "$keys" ]; then
+            echo "::error::a private key is committed - remove it from the history and make a new one: $keys"
+            exit 1
+          fi
+
+      - name: Verify backend and APK source match
+        env:
+          XBOX_SOURCE_TREE: ${{ needs.source.outputs.tree-sha }}
+        run: test "$(git rev-parse 'HEAD^{tree}')" = "$XBOX_SOURCE_TREE"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-cleanup: on-success
+
+      - name: Resolve the pinned Android NDK
+        run: bash tools/ci/resolve-ndk.sh
+
+      - name: Set the APK build label
+        id: build-label
+        env:
+          PR_TITLE: ''
+          BUILD_REF: ${{ github.ref_name }}
+          BUILD_SHA: ${{ github.sha }}
+        run: bash tools/ci/build-label.sh
+
+      - name: Rust toolchain for the store engines (aarch64-linux-android)
+        id: rust
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-linux-android
+          echo "rustc=$(rustc -V | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+          rustc -V; cargo -V
+
+      - name: Cache cargo registry and the store engines' target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin/cargo-ndk
+            app/src/main/rust/stores/target
+          key: stores-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NDK_VERSION }}-${{ steps.rust.outputs.rustc }}-${{ hashFiles('app/src/main/rust/stores/Cargo.lock') }}-${{ hashFiles('app/src/main/rust/stores/src/**', 'app/src/main/rust/stores/Cargo.toml', 'app/src/main/rust/stores/build.rs', 'app/src/main/rust/stores/.cargo/**', 'app/build.gradle') }}
+          restore-keys: |
+            stores-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NDK_VERSION }}-${{ steps.rust.outputs.rustc }}-${{ hashFiles('app/src/main/rust/stores/Cargo.lock') }}-
+            stores-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.NDK_VERSION }}-${{ steps.rust.outputs.rustc }}-
+
+      - name: cargo-ndk
+        run: |
+          set -euo pipefail
+          command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
+          cargo ndk --version
+
+      - name: Cache the CMake build tree
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/.cxx
+            app/build/intermediates/cxx
+          key: cxx-${{ env.NDK_VERSION }}-${{ hashFiles('app/src/main/cpp/**', 'tools/vr/src/xr_*.h') }}
+          restore-keys: |
+            cxx-${{ env.NDK_VERSION }}-
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepared-components
+          path: app/build
+      - name: Verify and unpack prepared components
+        env:
+          SOURCE_TREE: ${{ needs.source.outputs.tree-sha }}
+        run: python3 tools/components/prepare.py unpack --tree "$SOURCE_TREE"
+
+      # A hosted runner needs over 20 minutes per launcher; rebuild only when its sources change, and save each
+      # build as soon as it finishes so a later timeout cannot discard it.
+      - name: Restore the Ubisoft launcher build
+        id: ubisoft-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-ubisoft
+          key: ubisoft-launcher-v1-${{ steps.rust.outputs.rustc }}-${{ hashFiles('tools/ubisoft-launcher/src/**', 'tools/ubisoft-launcher/Cargo.toml', 'tools/ubisoft-launcher/Cargo.lock', 'tools/ubisoft-launcher/build.sh', 'tools/ubisoft-launcher/build.rs', 'tools/ubisoft-launcher/.cargo/**') }}
+      - name: Ubisoft launcher service (x86_64-pc-windows-gnu)
+        if: steps.ubisoft-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          command -v x86_64-w64-mingw32-gcc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64; }
+          bash tools/ubisoft-launcher/build.sh
+      - name: Save the Ubisoft launcher build
+        if: steps.ubisoft-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-ubisoft
+          key: ${{ steps.ubisoft-cache.outputs.cache-primary-key }}
+
+      - name: Restore the Rockstar launcher build
+        id: rockstar-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-rockstar
+          key: rockstar-launcher-v1-${{ steps.rust.outputs.rustc }}-${{ hashFiles('tools/rockstar-launcher/src/**', 'tools/rockstar-launcher/Cargo.toml', 'tools/rockstar-launcher/Cargo.lock', 'tools/rockstar-launcher/build.sh', 'tools/rockstar-launcher/build.rs', 'tools/rockstar-launcher/.cargo/**') }}
+      - name: Rockstar launcher service (32-bit and 64-bit)
+        if: steps.rockstar-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          command -v i686-w64-mingw32-gcc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-i686; }
+          command -v x86_64-w64-mingw32-gcc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64; }
+          bash tools/rockstar-launcher/build.sh
+      - name: Save the Rockstar launcher build
+        if: steps.rockstar-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-rockstar
+          key: ${{ steps.rockstar-cache.outputs.cache-primary-key }}
+
+      - name: Restore the Epic launcher build
+        id: epic-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-epic
+          key: epic-launcher-v1-${{ steps.rust.outputs.rustc }}-${{ hashFiles('tools/epic-launcher/src/**', 'tools/epic-launcher/Cargo.toml', 'tools/epic-launcher/Cargo.lock', 'tools/epic-launcher/build.sh', 'tools/epic-launcher/build.rs', 'tools/epic-launcher/.cargo/**') }}
+      - name: Epic Games Launcher parent stand-in (x86_64-pc-windows-gnu)
+        if: steps.epic-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          command -v x86_64-w64-mingw32-gcc >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64; }
+          bash tools/epic-launcher/build.sh
+      - name: Save the Epic launcher build
+        if: steps.epic-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-epic
+          key: ${{ steps.epic-cache.outputs.cache-primary-key }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: xbox-arm64
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-xbox
+
+      - name: Cache checksum-pinned pack inputs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/droiddeck-pack-inputs
+            ~/.cache/droiddeck-build
+          key: pack-inputs-v2-${{ hashFiles('tools/packs/build.sh', 'tools/packs/fetch-verified.sh', 'tools/packs/tracking/release.env', 'tools/packs/zstd/release.env', 'tools/powervr/release.json') }}
+          restore-keys: pack-inputs-v2-
+      - name: Build the add-on packs
+        run: |
+          python3 tools/powervr/fetch.py
+          bash tools/packs/build.sh app/build/packs
+
+      - name: Pin the Syncthing source
+        id: syncthing-src
+        run: |
+          set -euo pipefail
+          git submodule update --init --recursive tools/syncthing/syncthing-android
+          echo "commit=$(git -C tools/syncthing/syncthing-android/syncthing/src/github.com/syncthing/syncthing rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Cache Syncthing
+        id: syncthing
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/jniLibs/arm64-v8a/libsyncthingnative.so
+          key: syncthing-${{ env.NDK_VERSION }}-${{ hashFiles('tools/syncthing/build.sh', 'tools/syncthing/syncthing-android/gradle/libs.versions.toml') }}-${{ steps.syncthing-src.outputs.commit }}
+      - uses: actions/setup-go@v5
+        if: steps.syncthing.outputs.cache-hit != 'true'
+        with:
+          go-version: stable
+          cache: false
+      - name: Build Syncthing
+        if: steps.syncthing.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          export NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          tools/syncthing/build.sh app/src/main/jniLibs/arm64-v8a
+
+      - name: Check the proot pack pin against this build
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source tools/packs/proot/release.env
+          sha=$(sha256sum app/build/packs/proot.tar.zst | cut -d' ' -f1)
+          size=$(stat -c %s app/build/packs/proot.tar.zst)
+          if [ "$sha" != "$PROOT_PACK_SHA256" ] || [ "$size" != "$PROOT_PACK_SIZE" ]; then
+            level=warning
+            if [ "$GITHUB_EVENT_NAME" = pull_request ]; then level=error; fi
+            echo "::$level::built proot pack $sha ($size bytes) does not match tools/packs/proot/release.env ($PROOT_PACK_SHA256, $PROOT_PACK_SIZE bytes). Source builds download the pinned pack, so set PROOT_PACK_SHA256=$sha and PROOT_PACK_SIZE=$size in tools/packs/proot/release.env."
+            if [ "$level" = error ]; then exit 1; fi
+          fi
+
+      - name: Check out MaliBridge
+        run: git submodule update --init external/MaliBridge
+      - name: Fetch the Mali (Venus) component (tools/venus/release.env)
+        run: |
+          set -euo pipefail
+          . tools/venus/release.env
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o venus.tzst \
+            "https://github.com/${VENUS_REPO}/releases/download/${VENUS_TAG}/venus.tzst"
+          echo "${VENUS_SHA256}  venus.tzst" | sha256sum -c -
+          tar --use-compress-program=unzstd -xf venus.tzst -C app/src/main
+          test -f app/src/main/jniLibs/arm64-v8a/libvirgl_test_server.so
+          test -f app/src/main/assets/venus/libvulkan_virtio.so
+          rm venus.tzst
+
+      - name: Build
+        id: build
+        env:
+          DROIDDECK_BUILD_LABEL: ${{ steps.build-label.outputs.label }}
+        run: |
+          set -o pipefail
+          python3 tools/powervr/fetch.py
+          python3 tools/release/runtime_inputs.py record
+          ./gradlew assembleRelease :app:lintVitalRelease --console=plain -PndkVersion="$NDK_VERSION" 2>&1 | tee /tmp/build.log
+          python3 tools/release/check_session_assets.py app/build/outputs/apk/release/app-release.apk
+          python3 tools/release/runtime_inputs.py apk app/build/outputs/apk/release/app-release.apk
+
+      - name: Check the store engines' library
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}}"
+          python3 tools/release/check_android_libraries.py app/build/outputs/apk/release/app-release.apk \
+            --readelf "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          git diff --stat -- app/src/main/rust/stores/Cargo.lock
+          git diff --exit-code -- app/src/main/rust/stores/Cargo.lock \
+            || { echo "::error::Cargo.lock changed during the build; commit the regenerated lockfile (uploaded as stores-cargo-lock)"; exit 1; }
+
+      - name: Upload the regenerated Cargo.lock
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stores-cargo-lock
+          path: app/src/main/rust/stores/Cargo.lock
+          if-no-files-found: ignore
+          overwrite: true
+
+      - name: Stage APK and record source changes
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/hdmi-input"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/hdmi-input/app-release.apk"
+          git diff --binary "$UPSTREAM_MAIN" "$GITHUB_SHA" > "$RUNNER_TEMP/hdmi-input/source-changes.patch"
+          {
+            printf 'Upstream main: %s\nPR #3426 head: %s\nBuilt commit: %s\n\n' "$UPSTREAM_MAIN" "$HDMI_PR_HEAD" "$GITHUB_SHA"
+            git log --format='%h %s' "$UPSTREAM_MAIN..$GITHUB_SHA"
+            git diff --stat "$UPSTREAM_MAIN" "$GITHUB_SHA"
+          } > "$RUNNER_TEMP/hdmi-input/source-changes.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: droiddeck-hdmi-build-input
+          path: ${{ runner.temp }}/hdmi-input/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: droiddeck-packs
+          path: app/build/packs/*.tar.zst
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          overwrite: true
+
+  store-tests:
+    name: Store engines host tests
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          sparse-checkout: |
+            /*
+            !/docs/releases/media/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify backend and test source match
+        env:
+          XBOX_SOURCE_TREE: ${{ needs.source.outputs.tree-sha }}
+        run: test "$(git rev-parse 'HEAD^{tree}')" = "$XBOX_SOURCE_TREE"
+      - name: Rust toolchain
+        id: rust
+        run: echo "rustc=$(rustc -V | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+      - name: Cache cargo registry and the host test target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            app/src/main/rust/stores/target
+          key: stores-host-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ hashFiles('app/src/main/rust/stores/Cargo.lock') }}-${{ hashFiles('app/src/main/rust/stores/src/**', 'app/src/main/rust/stores/Cargo.toml', 'app/src/main/rust/stores/build.rs') }}
+          restore-keys: |
+            stores-host-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ hashFiles('app/src/main/rust/stores/Cargo.lock') }}-
+            stores-host-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-
+      - name: Store engines host unit tests
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          cd app/src/main/rust/stores
+          cargo test --locked 2>&1 | tail -60
+      - name: Windows launcher service host unit tests
+        timeout-minutes: 10
+        run: |
+          cargo test --locked --manifest-path tools/ubisoft-launcher/Cargo.toml
+          cargo test --locked --manifest-path tools/rockstar-launcher/Cargo.toml
+          cargo test --locked --manifest-path tools/epic-launcher/Cargo.toml
+
+  python-tests:
+    name: Python and native regression tests
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          sparse-checkout: |
+            /*
+            !/docs/releases/media/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify backend and test source match
+        env:
+          XBOX_SOURCE_TREE: ${{ needs.source.outputs.tree-sha }}
+        run: test "$(git rev-parse 'HEAD^{tree}')" = "$XBOX_SOURCE_TREE"
+      - name: Install Python test dependencies
+        timeout-minutes: 7
+        run: bash tools/ci/install-ubuntu-packages.sh python3-yaml gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user libvulkan-dev mesa-vulkan-drivers spirv-tools
+      - name: Resolve the pinned Android NDK
+        run: bash tools/ci/resolve-ndk.sh
+
+      - name: Check Quest tracking IPC
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}}"
+          VK_INCLUDE=$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/sysroot/usr/include | head -1)
+          mkdir -p build/vr/include
+          cp -R "$VK_INCLUDE/vulkan" build/vr/include/
+          if [ -d "$VK_INCLUDE/vk_video" ]; then cp -R "$VK_INCLUDE/vk_video" build/vr/include/; fi
+          g++ -std=c++17 -Wall -Wextra -Werror -pthread tools/vr/tests/test_xr_tracking.cpp -o /tmp/test-xr-tracking
+          /tmp/test-xr-tracking
+          g++ -std=c++17 -Wall -Wextra -Werror tools/vr/tests/test_xr_touch.cpp -o /tmp/test-xr-touch
+          /tmp/test-xr-touch
+          g++ -std=c++17 -Wall -Wextra -Werror tools/vr/tests/test_pad_controller_config.cpp -o /tmp/test-pad-controller-config
+          /tmp/test-pad-controller-config
+          g++ -std=c++17 -Wall -Wextra -Werror -pthread tools/vr/tests/test_xr_vsync.cpp -o /tmp/test-xr-vsync
+          /tmp/test-xr-vsync
+          g++ -std=c++17 -Wall -Wextra -Werror -pthread tools/vr/tests/test_xr_frames.cpp -o /tmp/test-xr-frames
+          /tmp/test-xr-frames
+          cc -Itools/vr/third_party/wayland -c tools/vr/src/wayland_client_stub.c -o /tmp/test-wayland-stub.o
+          cc -Itools/vr/third_party/wayland -c app/src/main/cpp/waylandcomp/generated/xdg-shell-protocol.c -o /tmp/test-xdg-shell.o
+          g++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-missing-field-initializers -pthread -Ibuild/vr/include \
+            -Itools/vr/third_party/wayland -Iapp/src/main/cpp/waylandcomp/generated \
+            tools/vr/tests/test_presenter_shutdown.cpp tools/vr/src/presenter.cpp /tmp/test-wayland-stub.o /tmp/test-xdg-shell.o \
+            -ldl -o /tmp/test-presenter-shutdown
+          timeout 10 /tmp/test-presenter-shutdown
+
+      - name: Fetch the Mali compatibility layer's headers
+        run: |
+          set -euo pipefail
+          sdk=$(sed -n 's/^SDK=//p' tools/venus/ci-build.sh)
+          bcdec=$(grep -o 'https://raw.githubusercontent.com/iOrange/bcdec/[^ ]*' tools/venus/ci-build.sh)
+          mkdir -p build/layer-deps/bcdec
+          git -c advice.detachedHead=false clone -q --depth 1 -b "$sdk" https://github.com/KhronosGroup/Vulkan-Headers.git build/layer-deps/vulkan
+          git -c advice.detachedHead=false clone -q --depth 1 -b "$sdk" https://github.com/KhronosGroup/SPIRV-Headers.git build/layer-deps/spirv
+          curl -sSfL -o build/layer-deps/bcdec/bcdec.h "$bcdec"
+
+      - name: Steam import and game environment tests
+        run: bash tools/ci/run-python-tests.sh
+
+  android-tests:
+    needs: source
+    uses: ./.github/workflows/hdmi-unit-tests.yml
+
+  checks:
+    name: Compile and test APK
+    needs: [build, python-tests, store-tests, android-tests]
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require compilation and every test job
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          PYTHON_RESULT: ${{ needs.python-tests.result }}
+          STORE_RESULT: ${{ needs.store-tests.result }}
+          ANDROID_RESULT: ${{ needs.android-tests.result }}
+        run: test "$BUILD_RESULT" = success && test "$PYTHON_RESULT" = success && test "$STORE_RESULT" = success && test "$ANDROID_RESULT" = success
+
+  sign:
+    name: Sign and verify isolated HDMI APK
+    needs: [build, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: droiddeck-hdmi-build-input
+          path: in
+
+      - name: Sign with the Fork's persistent test key
+        env:
+          HDMI_KEYSTORE_B64: ${{ secrets.DROIDDECK_HDMI_KEYSTORE_B64 }}
+          HDMI_KEYSTORE_PASSWORD: ${{ secrets.DROIDDECK_HDMI_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${HDMI_KEYSTORE_B64:?Missing DROIDDECK_HDMI_KEYSTORE_B64}"
+          : "${HDMI_KEYSTORE_PASSWORD:?Missing DROIDDECK_HDMI_KEYSTORE_PASSWORD}"
+          key="$RUNNER_TEMP/droiddeck-hdmi.p12"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; base64 --decode <<<"$HDMI_KEYSTORE_B64" > "$key")
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          mkdir -p out
+          "$TOOLS/zipalign" -P 16 -f 4 in/app-release.apk "$RUNNER_TEMP/app-aligned.apk"
+          "$TOOLS/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-pass env:HDMI_KEYSTORE_PASSWORD \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false \
+            --out "out/DroidDeck-HDMI-PR3426-${GITHUB_SHA::7}.apk" "$RUNNER_TEMP/app-aligned.apk"
+
+      - name: Verify package, signature and checksum
+        env:
+          HDMI_CERT_SHA256: ${{ vars.DROIDDECK_HDMI_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          : "${HDMI_CERT_SHA256:?Missing DROIDDECK_HDMI_CERT_SHA256}"
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)
+          apk="out/DroidDeck-HDMI-PR3426-${GITHUB_SHA::7}.apk"
+          "$TOOLS/zipalign" -c -P 16 4 "$apk"
+          package=$("$TOOLS/aapt" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          test "$package" = "$HDMI_PACKAGE"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$apk" > out/signature.txt
+          grep -Fx "Verified using v2 scheme (APK Signature Scheme v2): true" out/signature.txt
+          grep -Fx "Verified using v3 scheme (APK Signature Scheme v3): true" out/signature.txt
+          signer=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' out/signature.txt)
+          test "$signer" = "$HDMI_CERT_SHA256"
+          (cd out && sha256sum -- *.apk > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
+          cp in/source-changes.* out/
+          {
+            printf 'Commit: %s\nPackage: %s\nCertificate SHA-256: %s\n' "$GITHUB_SHA" "$package" "$signer"
+            printf 'Run: %s/%s/actions/runs/%s (attempt %s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'APK compilation, lint, unit tests, native tests, package and signature checks passed.\n'
+            cat out/SHA256SUMS.txt
+          } > out/build-result.txt
+          cat out/build-result.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: droiddeck-hdmi-pr-3426
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
