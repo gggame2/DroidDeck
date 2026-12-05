@@ -39,6 +39,7 @@ jobs:
       - name: Set the APK build label
         id: build-label
         env:
+          PR_TITLE: ''
           BUILD_REF: ${{ github.ref_name }}
           BUILD_SHA: ${{ github.sha }}
         run: bash tools/ci/build-label.sh
