@@ -2,6 +2,7 @@ name: Build AAudio sink module
 
 on:
   push:
+    branches-ignore: [hdmi/pr-3426]
     paths:
       - 'tools/aaudio-sink/**'
       - '.github/workflows/build-aaudio-sink.yml'

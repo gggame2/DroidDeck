@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  UPSTREAM_MAIN: 872c5e183482db6f760dcf5a12d3df146a7901ab
+  UPSTREAM_MAIN: 10506d9c9c072455fb7c93214e04e77a957a7a2e
   HDMI_PR_HEAD: 999ade633fcc67060d9deeb554caa5fa3f0c704f
 
 jobs:
@@ -199,11 +199,8 @@ jobs:
       - name: Build the Mali bridge's Linux side
         run: python3 tools/components/prepare.py vkbridge
 
-      - name: Fetch the Debian image the preloads build in
+      - name: Pull the pinned Debian image the x86 preloads build in
         if: steps.component-preloads.outputs.x86 != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DROIDDECK_DEBIAN_IMAGE_REPOSITORY: Droid-Deck/DroidDeck
         run: python3 tools/components/prepare.py debian-image
 
       - name: Build the x86 preloads FEX guests load (glibc 2.31)
@@ -240,6 +237,12 @@ jobs:
           aarch64-linux-gnu-gcc -O2 -Wall -o "$D/usr/local/bin/droiddeck-glprobe" tools/venus/glprobe.c -ldl
           aarch64-linux-gnu-strip --strip-unneeded "$D/usr/local/bin/droiddeck-glprobe"
 
+      - name: Build the LSE atomics emulator for ARMv8.0 CPUs
+        run: bash tools/linuxfs/lse-emu/build.sh app/src/main/assets/linuxfs
+
+      - name: Build the session snapshot tools
+        run: bash tools/snapshot/build.sh app/src/main/assets/linuxfs
+
       - name: Check the preloads
         run: |
           set -euo pipefail
@@ -257,6 +260,12 @@ jobs:
 
       - name: Build the DiRT 3 / DiRT Showdown ws2_32 stand-in
         run: python3 tools/components/prepare.py dirt-ws2
+
+      - name: Build the shader pipeline replayer
+        run: python3 tools/components/prepare.py fossilize
+
+      - name: Build the LSFG engine's DSP library
+        run: python3 tools/components/prepare.py lsfg-npu
 
       - name: Cache graphics driver inputs
         uses: actions/cache@v4
@@ -541,7 +550,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/hdmi-input"
           cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/hdmi-input/app-release.apk"
-          git diff --binary "$UPSTREAM_MAIN" "$GITHUB_SHA" > "$RUNNER_TEMP/hdmi-input/source-changes.patch"
+          git diff --binary --full-index "$UPSTREAM_MAIN" "$GITHUB_SHA" > "$RUNNER_TEMP/hdmi-input/source-changes.patch"
           {
             printf 'Upstream main: %s\nPR #3426 head: %s\nBuilt commit: %s\n\n' "$UPSTREAM_MAIN" "$HDMI_PR_HEAD" "$GITHUB_SHA"
             git log --format='%h %s' "$UPSTREAM_MAIN..$GITHUB_SHA"
